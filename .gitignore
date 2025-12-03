@@ -1,0 +1,28 @@
+# Python cache
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# macOS
+**/.DS_Store
+.DS_Store
+
+# Data and checkpoints
+benchmarks/
+data/
+**/ckpts/
+survdiff/ckpts/
+survdiff/data/
+
+# Evaluation outputs
+evaluation/plots/
+
+# Workspace
+src/runnables/workspace/
+runnables/workspace/
+
+# Scripts and logs
+*.sh
+*.txt
+

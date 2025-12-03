@@ -1,0 +1,73 @@
+data:
+  dequant_dist: "uniform"
+  int_dequant_factor: 1
+
+unimodmlp_params:
+  num_layers: 3
+  d_token: 32
+  n_head: 4
+  factor: 24
+  bias: true
+  dim_t: 128
+
+diffusion_params:
+  sampler_params:
+    stochastic_sampler: true
+    second_order_correction: true
+
+  edm_params:
+    precond: true
+    sigma_data: 1.0
+    net_conditioning: "sigma"
+
+  noise_dist_params:
+    P_mean: -1.2
+    P_std: 1.2
+
+  noise_schedule_params:
+    sigma_min: 0.002
+    sigma_max: 20
+    rho: 7
+    eps_max: 0.001
+    eps_min: 0.00001
+    rho_init: 7.0
+    rho_offset: 5.0
+    k_init: -6.0
+    k_offset: 1.0
+
+train:
+  main:
+    steps: 1200
+    lr: 0.001
+    weight_decay: 0.0001
+    ema_decay: 0.999
+    batch_size: 256 
+    check_val_every: 1000
+    lr_scheduler: "reduce_lr_on_plateau" 
+    factor: 0.95
+    reduce_lr_patience: 50
+    closs_weight_schedule: "fixed"
+    c_lambda: 1.0
+    d_lambda: 1.0
+
+  survhead:
+    hidden_dim: 64
+    num_layers: 2
+    activation: "relu"
+    dropout: 0.1
+    use_layernorm: false
+
+survival:
+  cox_warmup_epochs: 150 
+  
+  adaptive_weighting: true
+  target_cox_ratio: 0.3 
+  calibration_steps: 10 
+  ema_momentum: 0.99 
+  
+  cox_reduction_alpha: 0.01 
+  
+sampling:
+  num_steps: 300 
+  guidance_scale: 1.0
+  samples_to_generate: 1024
