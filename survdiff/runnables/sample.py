@@ -4,6 +4,8 @@ import pandas as pd
 import json
 import argparse
 from pathlib import Path
+import pickle
+import yaml
 
 import sys
 import os
@@ -12,11 +14,12 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from utils_train import SurvDiffDataset
 from models.unified_ctime_diffusion import UnifiedCtimeDiffusion
 from modules.main_modules import Model, UniModMLP
-    
 
 def parse_args():
     p = argparse.ArgumentParser(description="Sampling from trained SurvDiff model")
     p.add_argument("--model_path", type=str, required=True, help="Path to trained model checkpoint")
+    p.add_argument("--config", type=str, default=None,
+                   help="Path to config file used for training. Defaults to config.pkl next to the checkpoint.")
     p.add_argument("--dataset", type=str, required=True, help="Dataset name")
     p.add_argument("--num_samples", type=int, default=1000, help="Number of samples to generate")
     p.add_argument("--output_path", type=str, required=True, help="Output CSV file path (suggest: outputs/generated_data/filename.csv)")
@@ -26,8 +29,29 @@ def parse_args():
                    help="Apply administrative censoring: cap survival times to study length and set events to censored for capped times")
     return p.parse_args()
 
-def load_pretrained_model(model_path, dataset, device):
+def load_config(model_path, config_path=None):
+    if config_path is not None:
+        path = Path(config_path)
+        if not path.exists():
+            raise FileNotFoundError(f"Config file not found: {path}")
+    else:
+        path = Path(model_path).resolve().parent / "config.pkl"
+        if not path.exists():
+            path = Path(__file__).resolve().parent.parent / "config" / "default.yaml"
+
+    if path.suffix == ".pkl":
+        with open(path, "rb") as f:
+            config = pickle.load(f)
+    else:
+        with open(path, "r") as f:
+            config = yaml.safe_load(f)
+
+    print(f"Using config: {path}")
+    return config
+
+def load_pretrained_model(model_path, dataset, config, device):
     
+    print(f"Loading pretrained model from {model_path}")
     
     info_path = f'data/{dataset}/info.json'
     with open(info_path, 'r') as f:
@@ -46,45 +70,42 @@ def load_pretrained_model(model_path, dataset, device):
         denoise_state_dict = checkpoint['denoise_fn']
         num_schedule_state_dict = checkpoint['num_schedule'] 
         cat_schedule_state_dict = checkpoint['cat_schedule']
+        print("Loading pretrained model from", model_path, "(survival format)")
     elif 'ema_model_state_dict' in checkpoint:
         denoise_state_dict = checkpoint['ema_model_state_dict']
         num_schedule_state_dict = checkpoint['ema_num_schedule_state_dict']
         cat_schedule_state_dict = None  
+        print("Loading pretrained model from", model_path, "(TabDiff EMA format)")
     elif 'model_state_dict' in checkpoint:
         denoise_state_dict = checkpoint['model_state_dict']
         num_schedule_state_dict = None
         cat_schedule_state_dict = None
+        print("Loading pretrained model from", model_path, "(TabDiff format)")
     else:
         raise ValueError(f"Unknown checkpoint format. Available keys: {list(checkpoint.keys())}")
     
     
     d_numerical, categories = train_data.d_numerical, train_data.categories
-    
-    tokenizer_weight_keys = [k for k in denoise_state_dict.keys() if 'tokenizer.weight' in k and 'cat_weight' not in k]
-    if tokenizer_weight_keys:
-        d_token = denoise_state_dict[tokenizer_weight_keys[0]].shape[1]
-    else:
-        d_token = 4 
-    
-    attention_keys = [k for k in denoise_state_dict.keys() if 'attention.W_q.weight' in k]
-    if attention_keys:
-        attention_dim = denoise_state_dict[attention_keys[0]].shape[0]
-        if attention_dim != d_token:
-            d_token = attention_dim
+    unimodmlp_params = config['unimodmlp_params']
     
     backbone = UniModMLP(
         d_numerical=d_numerical,
         categories=categories,
         survival_head=False, 
-        num_layers=2, 
-        d_token=int(d_token), 
-        n_head=1, 
-        factor=32, 
-        bias=True, 
-        dim_t=1024, 
+        num_layers=unimodmlp_params['num_layers'],
+        d_token=unimodmlp_params['d_token'],
+        n_head=unimodmlp_params['n_head'],
+        factor=unimodmlp_params['factor'],
+        bias=unimodmlp_params['bias'],
+        dim_t=unimodmlp_params['dim_t'],
         use_mlp=True
     )
-    model = Model(backbone, precond=True, sigma_data=1.0, net_conditioning='sigma')
+    model = Model(
+        backbone, 
+        precond=config['diffusion_params']['edm_params']['precond'], 
+        sigma_data=config['diffusion_params']['edm_params']['sigma_data'], 
+        net_conditioning=config['diffusion_params']['edm_params']['net_conditioning']
+    )
     
     
     diffusion = UnifiedCtimeDiffusion(
@@ -93,21 +114,22 @@ def load_pretrained_model(model_path, dataset, device):
         denoise_fn=model,
         y_only_model=None,
         survival_config={'use_survival': False},  
-        num_timesteps=50,
+        num_timesteps=config['sampling']['num_steps'],
         scheduler='power_mean',
-        sampler_params={
-            'stochastic_sampler': True,
-            'second_order_correction': False
-        },
+        sampler_params=config['diffusion_params']['sampler_params'],
         cat_scheduler='log_linear',
-        noise_dist='uniform_t',
+        noise_dist='log_norm',
+        edm_params=config['diffusion_params']['edm_params'],
+        noise_dist_params=config['diffusion_params']['noise_dist_params'],
+        noise_schedule_params=config['diffusion_params']['noise_schedule_params'],
         device=device,
     )
     
-    filtered_state_dict = {k: v for k, v in denoise_state_dict.items() 
-                          if not k.startswith('survival_mlp')}
-    
-    diffusion._denoise_fn.load_state_dict(filtered_state_dict, strict=False)
+    filtered_state_dict = {
+        k: v for k, v in denoise_state_dict.items()
+        if "survival_mlp" not in k
+    }
+    diffusion._denoise_fn.load_state_dict(filtered_state_dict, strict=True)
     
     if num_schedule_state_dict is not None:
         diffusion.num_schedule.load_state_dict(num_schedule_state_dict)
@@ -123,6 +145,7 @@ def sample_data(diffusion, num_samples, batch_size, device):
     
     diffusion.eval()
     
+    print(f"Generating {num_samples} samples...")
     
     # Generate samples in batches
     all_samples = []
@@ -222,7 +245,8 @@ def main():
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     
-    diffusion, train_data, info = load_pretrained_model(args.model_path, args.dataset, device)
+    config = load_config(args.model_path, args.config)
+    diffusion, train_data, info = load_pretrained_model(args.model_path, args.dataset, config, device)
     
     synthetic_data = sample_data(diffusion, args.num_samples, args.batch_size, device)
     
@@ -234,6 +258,8 @@ def main():
     syn_df.to_csv(output_path, index=False)
     
     print(f"Saved {len(syn_df)} synthetic samples to {output_path}")
+    print("Sample statistics:")
+    print(syn_df.describe())
 
 if __name__ == "__main__":
     main()
